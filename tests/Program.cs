@@ -94,17 +94,27 @@ static class Tests
                 Equal(Protocol.Format((double)float.MaxValue, "volume"), "340282346638528860000000000000000000000.00");
                 Equal(Protocol.Format((double)float.Epsilon, "volume"), "0.00");
             });
-            Test("density rounded to integer without scaling", () =>
+            Test("density preserves decoded value", () =>
             {
-                foreach (var (value, expected) in new[] { (739.85, "740"), (739.5, "740"), (739.49, "739"), (-739.5, "-740"), (735.0, "735"), (-0.1, "0"), (1000.0, "1000"), (0.0, "0") })
-                    foreach (string name in Protocol.Densities) Equal(Protocol.Format(value, name), expected);
+                foreach (var (value, expected) in new[] { (739.85, "739.85"), (739.5, "739.5"), (739.49, "739.49"), (-739.85, "-739.85"), (735.0, "735"), (-0.01, "-0.01"), (1000.0, "1000"), (0.0, "0") })
+                    foreach (string name in Protocol.Densities)
+                    {
+                        Equal(Protocol.Format(value, name), expected);
+                        Equal(Protocol.Format(value, name, "comma"), expected.Replace('.', ','));
+                    }
+            });
+            Test("temperature scaled and rounded", () =>
+            {
+                foreach (var (value, expected) in new[] { (14.840677261352539, "1484"), (14.845, "1485"), (-14.845, "-1485"), (-0.001, "0"), (0.0, "0") })
+                    foreach (string separator in new[] { "dot", "comma" }) Equal(Protocol.Format(value, "temperature", separator), expected);
+                foreach (string name in Protocol.Densities) Equal(Protocol.Format(830.2, name), "830.2");
             });
             Test("decode float32 and selected fields", () =>
             {
                 var row = Protocol.Parse(Packed(), "i21404", ["density", "mass", "level"])[4];
                 Equal(row.Count, 3); Equal((double)row["level"], 922.125);
                 Equal(Protocol.Format(row["mass"], "mass"), "34765.25");
-                Equal(Protocol.Format(row["density"], "density", "comma"), "740");
+                Equal(Protocol.Format(row["density"], "density", "comma"), "739,8499755859375");
             });
             Test("all tanks and duplicate protection", () =>
             {
@@ -143,7 +153,8 @@ static class Tests
                 var tanks = Protocol.Parse(Packed(values: [1000, 34765.24609375f, 739.85f, 100, 0, 15.285f]), "i21404", null);
                 using var json = JsonDocument.Parse(Protocol.Json(tanks));
                 var row = json.RootElement[0]; Equal(row.GetProperty("volume").GetDouble(), 1000.0);
-                Equal(row.GetProperty("mass").GetDouble(), 34765.25); Equal(row.GetProperty("density").GetDouble(), 740.0);
+                Equal(row.GetProperty("mass").GetDouble(), 34765.25); Equal(row.GetProperty("density").GetDouble(), (double)739.85f);
+                Equal(row.GetProperty("temperature").GetDouble(), 1528.0);
                 Equal(row.GetProperty("device_time").GetString(), "2026-11-16T12:00:00");
                 Equal(row.EnumerateObject().Count(), 10);
                 foreach (string name in new[] { "commands", "ok", "checksum_verified", "attempts", "reports", "units", "delivery_in_progress", "measurements" }) Assert(!row.TryGetProperty(name, out _));
@@ -244,7 +255,7 @@ static class Tests
             if (args.Length > 1)
             {
                 string executable = Path.GetFullPath(args[1]);
-                foreach (string scenario in new[] { "all", "single", "mass", "mixed", "level", "atomic failure", "missing field", "no fallback", "invalid arguments", "utf8 error" })
+                foreach (string scenario in new[] { "all", "single", "mass", "mixed", "level", "temperature", "atomic failure", "missing field", "no fallback", "invalid arguments", "utf8 error" })
                     await Test("EXE " + scenario, async () =>
                     {
                         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -256,6 +267,7 @@ static class Tests
                             "single" => ["--tank", "4", "--param", "density", "--decimal-separator", "comma"],
                             "mass" => ["--tank", "4", "--param", "mass", "--decimal-separator", "comma"],
                             "mixed" => ["--tank", "4", "--param", "level", "density", "mass", "--decimal-separator", "comma"],
+                            "temperature" => ["--tank", "4", "--param", "temperature", "--decimal-separator", "comma"],
                             "level" => ["--tank", "4", "--param", "level"],
                             "no fallback" => ["--tank", "4", "--param", "tc_volume"],
                             "missing field" => ["--tank", "4", "--param", "tc_density"],
@@ -272,7 +284,7 @@ static class Tests
                                 string command = await ReadRequest(connection.GetStream(), deadline.Token);
                                 requests.Add(command);
                                 Assert(command.StartsWith("i214"), "Unexpected request: " + command);
-                                float[] values = [1000, 34765.24609375f, 739.85f, 100, 0, 15.285f];
+                                float[] values = [1000, 34765.24609375f, 830.2f, 100, 0, 14.840677261352539f];
                                 string records = command.EndsWith("00") ? string.Concat(Enumerable.Range(1, 4).Select(t => Record(t, values))) : Record(4, values);
                                 byte[] frame = Frame(command + "2611161200" + records);
                                 if (scenario == "atomic failure") frame[^5] = (byte)'Z';
@@ -304,14 +316,16 @@ static class Tests
                                     using (var json = JsonDocument.Parse(output))
                                     {
                                         Equal(json.RootElement.GetArrayLength(), 4);
-                                        Equal(json.RootElement[3].GetProperty("density").GetDouble(), 740.0);
+                                        Equal(json.RootElement[3].GetProperty("density").GetDouble(), (double)830.2f);
                                         Equal(json.RootElement[3].GetProperty("mass").GetDouble(), 34765.25);
+                                        Equal(json.RootElement[3].GetProperty("temperature").GetDouble(), 1484.0);
                                         Equal(json.RootElement[3].EnumerateObject().Count(), 10);
                                     }
                                     Equal(string.Join(',', requests), "i21400"); break;
-                                case "single": Equal(output, "740"); Equal(requests[0], "i21404"); break;
+                                case "single": Equal(output, "830,2000122070312"); Equal(requests[0], "i21404"); break;
+                                case "temperature": Equal(output, "1484"); break;
                                 case "mass": Equal(output, "34765,25"); break;
-                                case "mixed": Equal(output, "100,00;740;34765,25"); Equal(string.Join(',', requests), "i21404"); break;
+                                case "mixed": Equal(output, "100,00;830,2000122070312;34765,25"); Equal(string.Join(',', requests), "i21404"); break;
                                 case "level": Equal(output, "100.00"); Equal(requests[0], "i21404"); break;
                             }
                         }

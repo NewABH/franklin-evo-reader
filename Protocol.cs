@@ -21,15 +21,15 @@ public static class Protocol
     public static readonly Dictionary<string, string> Parameters = new()
     {
         ["level"] = "Product level, 2 decimal places",
-        ["density"] = "Product density rounded to an integer, no scaling",
-        ["temperature"] = "Product temperature, 2 decimal places",
+        ["density"] = "Product density, unrounded decoded value, no scaling",
+        ["temperature"] = "Product temperature multiplied by 100 and rounded to an integer",
         ["volume"] = "Product volume, 2 decimal places",
         ["tc_volume"] = "Temperature-compensated volume, 2 decimal places",
         ["ullage"] = "Available tank volume, 2 decimal places",
         ["water_level"] = "Water height, 2 decimal places",
         ["water_volume"] = "Water volume, 2 decimal places, if supplied",
         ["mass"] = "Product mass, 2 decimal places, console-native units, no scaling",
-        ["tc_density"] = "TC density rounded to an integer, no scaling, if supplied",
+        ["tc_density"] = "TC density, unrounded decoded value, no scaling, if supplied",
         ["product_code"] = "Product code from the console",
         ["status"] = "Inventory status mask, four hexadecimal characters",
         ["delivery_in_progress"] = "Delivery flag: 1 or 0",
@@ -39,8 +39,8 @@ public static class Protocol
         ["tank"] = "Tank number from the response",
         ["device_time"] = "Console time as YYMMDDHHmm, no timezone conversion"
     };
-    public static readonly HashSet<string> TwoDecimals = ["level", "temperature", "volume", "tc_volume", "ullage", "water_level", "water_volume", "mass"];
-    // Плотность округляем до целого, не меняя масштаб исходного значения.
+    public static readonly HashSet<string> TwoDecimals = ["level", "volume", "tc_volume", "ullage", "water_level", "water_volume", "mass"];
+    // Плотность сохраняем без округления и масштабирования; меняется только десятичный разделитель.
     public static readonly HashSet<string> Densities = ["density", "tc_density"];
     static readonly HashSet<string> Derived = ["delivery_in_progress", "leak_test_in_progress", "invalid_fuel_height", "unknown_status_bits"];
     // Позиции измерений в i214. Базовый ответ EVO содержит первые шесть полей.
@@ -154,7 +154,7 @@ public static class Protocol
         // Формат R сохраняет декодированное значение при обратном чтении числа.
         // InvariantCulture исключает зависимость результата от локали Windows.
         string text = value is double d ? d.ToString("R", Inv) : Convert.ToString(value, Inv)!;
-        if (TwoDecimals.Contains(name) || Densities.Contains(name))
+        if (TwoDecimals.Contains(name) || name == "temperature")
         {
             // Десятичное округление половин от нуля. BigInteger позволяет работать
             // со всем диапазоном float32 без переполнения decimal и ошибок двоичного округления.
@@ -165,9 +165,11 @@ public static class Protocol
             int dot = parts[0].IndexOf('.');
             int fractional = dot < 0 ? 0 : parts[0].Length - dot - 1;
             BigInteger digits = BigInteger.Parse(parts[0].Replace(".", ""), Inv);
-            int precision = Densities.Contains(name) ? 0 : 2;
-            // Для плотности оставляем целые единицы; для остальных величин — сотые доли.
-            int shift = exponent - fractional + precision;
+            int precision = TwoDecimals.Contains(name) ? 2 : 0;
+            // Температуру умножаем на 100, затем округляем до целого.
+            // Сдвиг десятичного порядка исключает лишнее двоичное округление при умножении.
+            int scale = name == "temperature" ? 2 : 0;
+            int shift = exponent - fractional + precision + scale;
             if (shift >= 0) digits *= BigInteger.Pow(10, shift);
             else
             {
@@ -180,7 +182,7 @@ public static class Protocol
             text = (negative && digits != 0 ? "-" : "") +
                 (precision == 0 ? formatted : formatted.Insert(formatted.Length - precision, "."));
         }
-        if (separator == "comma" && (TwoDecimals.Contains(name) || Densities.Contains(name) || name.StartsWith("field_", StringComparison.Ordinal)))
+        if (separator == "comma" && (TwoDecimals.Contains(name) || Densities.Contains(name) || name == "temperature" || name.StartsWith("field_", StringComparison.Ordinal)))
             text = text.Replace('.', ',');
         return text;
     }
@@ -211,9 +213,9 @@ public static class Protocol
                             throw new ProtocolException("Invalid console date/time");
                         writer.WriteStringValue(date.ToString("yyyy-MM-dd'T'HH:mm:ss", Inv));
                     }
-                    // Плотность и округляемые измерения пишем числами, без кавычек.
-                    // Неизвестные дополнительные измерения сохраняем без преобразований.
-                    else if (TwoDecimals.Contains(name) || Densities.Contains(name)) writer.WriteRawValue(Format(value, name));
+                    // Округляемые измерения пишем числами, без кавычек.
+                    // Плотность и неизвестные дополнительные измерения сохраняем без преобразований.
+                    else if (TwoDecimals.Contains(name) || name == "temperature") writer.WriteRawValue(Format(value, name));
                     else if (value is double number) writer.WriteNumberValue(number);
                     else if (value is int integer) writer.WriteNumberValue(integer);
                     else writer.WriteStringValue((string)value);
